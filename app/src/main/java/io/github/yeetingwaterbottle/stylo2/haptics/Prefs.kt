@@ -2,7 +2,7 @@ package io.github.yeetingwaterbottle.stylo2.haptics
 
 import android.content.Context
 import androidx.core.content.edit
-import com.oplus.ipemanager.sdk.Vibration
+import com.oplus.ocs.ipemanager.sdk.Vibration
 
 /**
  * App settings.
@@ -26,11 +26,14 @@ class Prefs(context: Context) {
         set(value) = sp.edit { putBoolean(KEY_AUTO, value) }
 
     /** Stored by name, not ordinal, so reordering the enum cannot silently change it. */
-    var preset: Vibration
-        get() = runCatching {
-            Vibration.valueOf(sp.getString(KEY_PRESET, null) ?: Vibration.PENCIL.name)
-        }.getOrDefault(Vibration.PENCIL)
-        set(value) = sp.edit { putString(KEY_PRESET, value.name) }
+    val preset: Vibration?
+        get() = Vibration.valueOf(sp.getString(KEY_PRESET, null) ?: Vibration.PENCIL.name)
+            .takeUnless { it == Vibration.FUNCTION_VIBRATION }
+
+    fun choosePreset(value: Vibration) {
+        require(value != Vibration.FUNCTION_VIBRATION)
+        sp.edit { putString(KEY_PRESET, value.name) }
+    }
 
     fun isWhitelisted(pkg: String?): Boolean = pkg != null && pkg in whitelist
 

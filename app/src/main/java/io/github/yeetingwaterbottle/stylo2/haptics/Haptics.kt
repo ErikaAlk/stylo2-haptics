@@ -2,15 +2,10 @@ package io.github.yeetingwaterbottle.stylo2.haptics
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
-/**
- * Process-wide haptics controller.
- *
- * MainActivity and PenHapticsService must share one SDK connection.
- * StylusVibrationClient binds using the application context, so the binding lives
- * as long as the process; holding it here keeps the two from binding separately
- * and fighting over the state.
- */
+// 设置、前台检测和笔记服务共享同一个系统连接。所有震感命令在主线程提交。
 object Haptics {
 
     private const val TAG = "Stylo2Haptics"
@@ -18,9 +13,13 @@ object Haptics {
     @Volatile
     private var client: StylusVibrationClient? = null
 
-    /** Whether startFeedBackVibration is currently in effect, so we don't resend on every window change. */
-    @Volatile
-    private var running = false
+    private val active = MutableStateFlow(false)
+    val feedbackActive = active.asStateFlow()
+    private var running: Boolean
+        get() = active.value
+        set(value) { active.value = value }
+    private var writing = false
+    private var prepared = IPenFeedback.STOP
 
     fun client(context: Context): StylusVibrationClient =
         client ?: synchronized(this) {
@@ -31,22 +30,58 @@ object Haptics {
 
     fun bind(context: Context) = client(context).bind()
 
-    /** Reset on disconnect, otherwise the first start after reconnecting is swallowed as a duplicate. */
     fun onDisconnected() {
         running = false
+        writing = false
+        prepared = IPenFeedback.STOP
     }
 
-    /**
-     * Turn haptics on or off for the given foreground package. No-op unless auto mode is on.
-     * @return true if a command was actually sent
-     */
     fun applyForeground(context: Context, pkg: String?): Boolean {
         val prefs = Prefs(context)
         if (!prefs.autoMode) return false
-        return setRunning(context, prefs.isWhitelisted(pkg))
+        if (pkg == PenFeedbackService.NOTEBOOK && prefs.isWhitelisted(pkg)) {
+            return if (writing) false else setRunning(context, false)
+        }
+        finishWriting(context)
+        return setRunning(context, prefs.preset != null && prefs.isWhitelisted(pkg))
     }
 
-    /** Set the state directly (manual mode). Repeated calls with the same value are ignored. */
+    fun prepare(context: Context, texture: Int) {
+        if (texture == IPenFeedback.STOP) {
+            finishWriting(context)
+            return
+        }
+        if (writing || texture == prepared) return
+        val client = client(context)
+        if (client.connection.value.state != StylusVibrationClient.State.CONNECTED_SDK) return
+        if (running) setRunning(context, false)
+        client.setTexture(texture)
+        prepared = texture
+    }
+
+    fun contact(context: Context, texture: Int) {
+        val client = client(context)
+        if (client.connection.value.state != StylusVibrationClient.State.CONNECTED_SDK) return
+        if (writing) lift(context)
+        prepare(context, texture)
+        writing = setRunning(context, true)
+        if (writing) Log.d(TAG, "texture=$texture")
+    }
+
+    // 抬笔只关闭反馈，同一支笔下次接触屏幕时可以直接启动。
+    fun lift(context: Context) {
+        if (!writing) return
+        writing = false
+        setRunning(context, false)
+    }
+
+    fun finishWriting(context: Context) {
+        lift(context)
+        if (prepared == IPenFeedback.STOP) return
+        prepared = IPenFeedback.STOP
+        Prefs(context).preset?.let(client(context)::setVibrationType)
+    }
+
     fun setRunning(context: Context, on: Boolean): Boolean {
         if (on == running) return false
         val c = client(context)
@@ -60,11 +95,13 @@ object Haptics {
         return ok
     }
 
-    /** Called once the SDK is connected: push the stored preset and sync to the current foreground app. */
     fun onConnected(context: Context, foreground: String?) {
         val prefs = Prefs(context)
-        client(context).setVibrationType(prefs.preset)
-        running = false
+        if (prefs.autoMode) {
+            finishWriting(context)
+            setRunning(context, false)
+        }
+        prefs.preset?.let(client(context)::setVibrationType)
         if (prefs.autoMode) applyForeground(context, foreground)
     }
 }

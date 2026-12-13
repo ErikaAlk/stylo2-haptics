@@ -102,10 +102,13 @@ class PenHapticsService : AccessibilityService() {
         Haptics.applyForeground(this, pkg)
     }
 
-    override fun onInterrupt() = Unit
+    override fun onInterrupt() {
+        Haptics.finishWriting(this)
+    }
 
     override fun onDestroy() {
         instance = null
+        if (Prefs(this).autoMode) Haptics.applyForeground(this, null)
         retryJob?.cancel()
         scope.cancel()
         super.onDestroy()
@@ -124,6 +127,15 @@ class PenHapticsService : AccessibilityService() {
 
         @Volatile
         private var instance: PenHapticsService? = null
+
+        fun access(context: android.content.Context): Int {
+            val prefs = Prefs(context)
+            if (!prefs.autoMode) return IPenFeedback.MANUAL
+            if (!prefs.isWhitelisted(PenFeedbackService.NOTEBOOK)) return IPenFeedback.NOT_ALLOWED
+            val svc = instance ?: return IPenFeedback.WATCHER_OFF
+            if (svc.currentPkg != PenFeedbackService.NOTEBOOK) return IPenFeedback.BACKGROUND
+            return IPenFeedback.READY
+        }
 
         /** Re-apply the decision after the user edits the whitelist or toggles auto mode. */
         fun reevaluate() {
