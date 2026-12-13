@@ -20,6 +20,8 @@ object Haptics {
         set(value) { active.value = value }
     private var writing = false
     private var prepared = IPenFeedback.STOP
+    private var restorePreset = false
+    private var stopOnReconnect = false
 
     fun client(context: Context): StylusVibrationClient =
         client ?: synchronized(this) {
@@ -31,9 +33,19 @@ object Haptics {
     fun bind(context: Context) = client(context).bind()
 
     fun onDisconnected() {
+        if (writing) stopOnReconnect = true
         running = false
         writing = false
         prepared = IPenFeedback.STOP
+    }
+
+    fun penChanged(context: Context, available: Boolean) {
+        lift(context)
+        // 平板会记住笔型。重连后重新选笔，离开墨鹅时仍需恢复其他应用的预设。
+        prepared = IPenFeedback.STOP
+        if (available && (running || restorePreset) && PenHapticsService.access(context) != IPenFeedback.READY) {
+            applyPreset(context)
+        }
     }
 
     fun applyForeground(context: Context, pkg: String?): Boolean {
@@ -42,8 +54,11 @@ object Haptics {
         if (pkg == PenFeedbackService.NOTEBOOK && prefs.isWhitelisted(pkg)) {
             return if (writing) false else setRunning(context, false)
         }
-        finishWriting(context)
-        return setRunning(context, prefs.preset != null && prefs.isWhitelisted(pkg))
+        val enable = prefs.preset != null && prefs.isWhitelisted(pkg)
+        lift(context)
+        // 手写笔断开时，系统会忽略设置笔型的请求。进入允许的应用时重新发送预设。
+        if (restorePreset || (enable && !running)) applyPreset(context)
+        return setRunning(context, enable)
     }
 
     fun prepare(context: Context, texture: Int) {
@@ -57,6 +72,7 @@ object Haptics {
         if (running) setRunning(context, false)
         client.setTexture(texture)
         prepared = texture
+        restorePreset = true
     }
 
     fun contact(context: Context, texture: Int) {
@@ -77,9 +93,13 @@ object Haptics {
 
     fun finishWriting(context: Context) {
         lift(context)
-        if (prepared == IPenFeedback.STOP) return
+        if (restorePreset) applyPreset(context)
+    }
+
+    private fun applyPreset(context: Context) {
         prepared = IPenFeedback.STOP
         Prefs(context).preset?.let(client(context)::setVibrationType)
+        restorePreset = false
     }
 
     fun setRunning(context: Context, on: Boolean): Boolean {
@@ -97,11 +117,14 @@ object Haptics {
 
     fun onConnected(context: Context, foreground: String?) {
         val prefs = Prefs(context)
-        if (prefs.autoMode) {
-            finishWriting(context)
-            setRunning(context, false)
+        if (stopOnReconnect) stopOnReconnect = !client(context).stopVibration()
+        if (!prefs.autoMode) {
+            applyPreset(context)
+            return
         }
-        prefs.preset?.let(client(context)::setVibrationType)
-        if (prefs.autoMode) applyForeground(context, foreground)
+        lift(context)
+        setRunning(context, false)
+        restorePreset = true
+        applyForeground(context, foreground)
     }
 }

@@ -1,10 +1,8 @@
 package io.github.yeetingwaterbottle.stylo2.haptics
 
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
-import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -39,7 +37,6 @@ internal fun StylusVibrationClient.Connection.description(): String = when (stat
 class MainActivity : ComponentActivity() {
     private val client by lazy { Haptics.client(this) }
     private val prefs by lazy { Prefs(this) }
-    private var enabled by mutableStateOf(false)
     private var allowed by mutableStateOf(emptySet<String>())
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -51,10 +48,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val manager = getSystemService(AccessibilityManager::class.java)
-        enabled = manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-            .any { it.resolveInfo.serviceInfo.name == PenHapticsService::class.java.name &&
-                it.resolveInfo.serviceInfo.packageName == packageName }
         allowed = prefs.whitelist
     }
 
@@ -62,6 +55,7 @@ class MainActivity : ComponentActivity() {
     private fun SettingsPage() {
         val connection by client.connection.collectAsState()
         val running by Haptics.feedbackActive.collectAsState()
+        val enabled by PenHapticsService.watching.collectAsState()
         var auto by remember { mutableStateOf(prefs.autoMode) }
         var preset by remember { mutableStateOf(prefs.preset) }
         val connected = connection.state == StylusVibrationClient.State.CONNECTED_SDK

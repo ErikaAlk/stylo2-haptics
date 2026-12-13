@@ -9,6 +9,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -37,6 +39,7 @@ class PenHapticsService : AccessibilityService() {
         super.onServiceConnected()
         Log.i(TAG, "PenHapticsService connected")
         instance = this
+        connected.value = true
 
         scope.launch {
             Haptics.client(this@PenHapticsService).connection.collect { c ->
@@ -107,8 +110,11 @@ class PenHapticsService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        instance = null
-        if (Prefs(this).autoMode) Haptics.applyForeground(this, null)
+        if (instance === this) {
+            instance = null
+            connected.value = false
+            if (Prefs(this).autoMode) Haptics.applyForeground(this, null)
+        }
         retryJob?.cancel()
         scope.cancel()
         super.onDestroy()
@@ -127,6 +133,8 @@ class PenHapticsService : AccessibilityService() {
 
         @Volatile
         private var instance: PenHapticsService? = null
+        private val connected = MutableStateFlow(false)
+        val watching = connected.asStateFlow()
 
         fun access(context: android.content.Context): Int {
             val prefs = Prefs(context)

@@ -6,8 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.Parcel
+import com.oplus.ipemanager.sdk.ISDKAidlCallback
 import com.oplus.ipemanager.sdk.ISdkAidlInterface
 import com.oplus.ipemanager.sdk.IpeFeature
 import com.oplus.ocs.ipemanager.sdk.Vibration
@@ -27,22 +30,59 @@ class StylusVibrationClient(private val appContext: Context) {
     private val state = MutableStateFlow(Connection(State.DISCONNECTED))
     val connection = state.asStateFlow()
 
-    @Volatile private var sdk: ISdkAidlInterface? = null
+    private val main = Handler.createAsync(Looper.getMainLooper())
+    @Volatile private var link: PencilLink? = null
+    private val sdk get() = link?.api
+
+    // 每次重新配对或改变系统开关都会替换对象，过期查询只能写回旧对象。
+    internal class Capabilities {
+        @Volatile var writing = false
+        @Volatile var marker = false
+
+        fun supports(texture: Int): Boolean =
+            writing && (texture != IPenFeedback.MARKER || marker)
+    }
+
+    private inner class PencilLink(val api: ISdkAidlInterface) : ISDKAidlCallback.Stub() {
+        @Volatile var pen = Capabilities()
+            private set
+
+        private fun invalidate(available: Boolean) {
+            val replacement = Capabilities()
+            pen = replacement
+            main.post {
+                if (link === this@PencilLink && pen === replacement) Haptics.penChanged(appContext, available)
+            }
+        }
+
+        override fun onConnectionChanged(state: Int) = invalidate(state == BluetoothProfile.STATE_CONNECTED)
+        override fun onVibrationSwitchStateChange(on: Boolean) = invalidate(on)
+        override fun onFunctionFeedbackStateChange(on: Boolean) = Unit
+        override fun onDemoModeEnableChange(on: Boolean) = Unit
+    }
+
+    internal fun approval(texture: Int): Capabilities? {
+        val current = link ?: return null
+        return current.pen.takeIf { it.supports(texture) && current.api.asBinder().isBinderAlive }
+    }
+
     private var bound = false
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val desc = binder.interfaceDescriptor
             if (desc != ISdkAidlInterface.DESCRIPTOR) {
-                sdk = null
+                link = null
                 state.value = Connection(State.CONNECTED_WRONG_IFACE, SdkError.WrongInterface(desc))
                 return
             }
-            sdk = ISdkAidlInterface.Stub.asInterface(binder)
+            val current = PencilLink(ISdkAidlInterface.Stub.asInterface(binder))
+            link = current
+            current.api.setISdkAidlCallback(current)
             state.value = Connection(State.CONNECTED_SDK)
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
-            sdk = null
+            link = null
             state.value = Connection(State.DISCONNECTED)
         }
 
@@ -76,23 +116,33 @@ class StylusVibrationClient(private val appContext: Context) {
     fun unbind() {
         if (!bound) return
         if (Haptics.isRunning) stopVibration()
+        link?.let { if (it.api.asBinder().isBinderAlive) it.api.unsetISdkAidlCallback(it) }
         appContext.unbindService(conn)
         bound = false
-        sdk = null
+        link = null
         state.value = Connection(State.DISCONNECTED)
     }
 
     fun status(texture: Int): Int {
         if (state.value.error is SdkError.PermissionDenied) return IPenFeedback.PERMISSION_MISSING
-        val api = sdk ?: return IPenFeedback.SERVICE_OFF
-        return when {
+        val current = link ?: return IPenFeedback.SERVICE_OFF
+        val device = current.pen
+        val api = current.api
+        val state = when {
             !api.asBinder().isBinderAlive -> IPenFeedback.SERVICE_OFF
             api.pencilConnectState != BluetoothProfile.STATE_CONNECTED -> IPenFeedback.DISCONNECTED
             IpeFeature.FEEDBACK_VIBRATION !in api.supportFeatures -> IPenFeedback.UNSUPPORTED
             !api.vibrationSwitchState -> IPenFeedback.DISABLED
-            texture == IPenFeedback.MARKER && !api.supportsMarker() -> IPenFeedback.UNSUPPORTED
             else -> IPenFeedback.READY
         }
+        device.writing = state == IPenFeedback.READY
+        if (!device.writing) device.marker = false
+        if (state != IPenFeedback.READY) return state
+        if (texture == IPenFeedback.MARKER) {
+            device.marker = api.supportsMarker()
+            if (!device.marker) return IPenFeedback.UNSUPPORTED
+        }
+        return if (link === current && current.pen === device) IPenFeedback.READY else IPenFeedback.DISCONNECTED
     }
 
     // 手写笔服务 SDK 2.1 的 isNewFeatureSupported 位于原有十二个 AIDL 方法之后。
