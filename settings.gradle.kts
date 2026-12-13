@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Stylo2 Haptics"
 include(":app")
- 
+includeBuild(providers.gradleProperty("colorosKit").orElse("../coloros-ui-kit/android").get())

@@ -1,194 +1,186 @@
 package io.github.yeetingwaterbottle.stylo2.haptics
 
+import android.bluetooth.BluetoothProfile
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Handler
 import android.os.IBinder
-import android.util.Log
-import androidx.core.content.ContextCompat
+import android.os.Looper
+import android.os.Parcel
+import com.oplus.ipemanager.sdk.ISDKAidlCallback
 import com.oplus.ipemanager.sdk.ISdkAidlInterface
-import com.oplus.ipemanager.sdk.Vibration
+import com.oplus.ipemanager.sdk.IpeFeature
+import com.oplus.ocs.ipemanager.sdk.Vibration
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
-/**
- * StylusVibrationClient
- *
- * - No UI (no Toast/Snackbar) inside this class.
- * - Exposes a single StateFlow<Connection> you can observe in the UI.
- * - Differentiates permission errors vs. bind failures vs. wrong interface.
- */
 class StylusVibrationClient(private val appContext: Context) {
+    enum class State { DISCONNECTED, CONNECTING, CONNECTED_SDK, CONNECTED_WRONG_IFACE, ERROR }
 
-    companion object {
-        private const val TAG = "Stylo2Haptics"
-        private const val ACTION_PENCIL_SDK = "com.oplus.ipemanager.ACTION.PENCIL_SDK"
-        private const val PKG_IPE = "com.oplus.ipemanager"
-        private const val DESC_SDK = "com.oplus.ipemanager.sdk.ISdkAidlInterface"
-        private const val PERM_IOT = "com.oplus.permission.safe.IOT"
-    }
-
-    enum class State {
-        DISCONNECTED,
-        CONNECTING,
-        CONNECTED_SDK,
-        CONNECTED_WRONG_IFACE,
-        ERROR
-    }
-
-    /** Structured error the UI can render nicely. */
     sealed class SdkError {
         object PermissionDenied : SdkError()
-        object ServiceUnavailable : SdkError()               // bindService returned false / service missing
+        object ServiceUnavailable : SdkError()
         data class WrongInterface(val found: String?) : SdkError()
-        object NotConnected : SdkError()
-        data class Remote(val cause: Throwable?) : SdkError()
-        data class Unknown(val cause: Throwable?) : SdkError()
     }
 
-    /** UI observes this to get both state and (optional) error detail. */
     data class Connection(val state: State, val error: SdkError? = null)
+    private val state = MutableStateFlow(Connection(State.DISCONNECTED))
+    val connection = state.asStateFlow()
 
-    private val _connection = MutableStateFlow(Connection(State.DISCONNECTED, null))
-    val connection: StateFlow<Connection> = _connection
+    private val main = Handler.createAsync(Looper.getMainLooper())
+    @Volatile private var link: PencilLink? = null
+    private val sdk get() = link?.api
 
-    private var sdk: ISdkAidlInterface? = null
-    private var isBound: Boolean = false
+    // 每次重新配对或改变系统开关都会替换对象，过期查询只能写回旧对象。
+    internal class Capabilities {
+        @Volatile var writing = false
+        @Volatile var marker = false
 
+        fun supports(texture: Int): Boolean =
+            writing && (texture != IPenFeedback.MARKER || marker)
+    }
+
+    private inner class PencilLink(val api: ISdkAidlInterface) : ISDKAidlCallback.Stub() {
+        @Volatile var pen = Capabilities()
+            private set
+
+        private fun invalidate(available: Boolean) {
+            val replacement = Capabilities()
+            pen = replacement
+            main.post {
+                if (link === this@PencilLink && pen === replacement) Haptics.penChanged(appContext, available)
+            }
+        }
+
+        override fun onConnectionChanged(state: Int) = invalidate(state == BluetoothProfile.STATE_CONNECTED)
+        override fun onVibrationSwitchStateChange(on: Boolean) = invalidate(on)
+        override fun onFunctionFeedbackStateChange(on: Boolean) = Unit
+        override fun onDemoModeEnableChange(on: Boolean) = Unit
+    }
+
+    internal fun approval(texture: Int): Capabilities? {
+        val current = link ?: return null
+        return current.pen.takeIf { it.supports(texture) && current.api.asBinder().isBinderAlive }
+    }
+
+    private var bound = false
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            runCatching {
-                val desc = binder.interfaceDescriptor
-                Log.i(TAG, "onServiceConnected: $name, binder=$binder, iface=$desc")
-                if (desc == DESC_SDK) {
-                    sdk = ISdkAidlInterface.Stub.asInterface(binder)
-                    _connection.value = Connection(State.CONNECTED_SDK, null)
-                } else {
-                    sdk = null
-                    _connection.value = Connection(
-                        State.CONNECTED_WRONG_IFACE,
-                        SdkError.WrongInterface(desc)
-                    )
-                }
-            }.onFailure { t ->
-                Log.e(TAG, "onServiceConnected error", t)
-                sdk = null
-                _connection.value = Connection(State.ERROR, SdkError.Unknown(t))
+            val desc = binder.interfaceDescriptor
+            if (desc != ISdkAidlInterface.DESCRIPTOR) {
+                link = null
+                state.value = Connection(State.CONNECTED_WRONG_IFACE, SdkError.WrongInterface(desc))
+                return
             }
+            val current = PencilLink(ISdkAidlInterface.Stub.asInterface(binder))
+            link = current
+            current.api.setISdkAidlCallback(current)
+            state.value = Connection(State.CONNECTED_SDK)
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
-            Log.w(TAG, "onServiceDisconnected: $name")
-            sdk = null
-            isBound = false
-            _connection.value = Connection(State.DISCONNECTED, null)
+            link = null
+            state.value = Connection(State.DISCONNECTED)
+        }
+
+        override fun onBindingDied(name: ComponentName) {
+            onServiceDisconnected(name)
+            unbind()
+            bind()
+        }
+
+        override fun onNullBinding(name: ComponentName) {
+            unbind()
+            state.value = Connection(State.ERROR, SdkError.ServiceUnavailable)
         }
     }
 
-    /** Bind to the Pencil SDK service. Safe to call multiple times. */
     fun bind() {
-        if (isBound) return
-
-        // 1) Preflight permission check (signature perms will appear DENIED if app lacks them).
-        val hasIot = ContextCompat.checkSelfPermission(appContext, PERM_IOT) ==
-                PackageManager.PERMISSION_GRANTED
-        if (!hasIot) {
-            Log.w(TAG, "Missing permission: $PERM_IOT")
-            _connection.value = Connection(State.ERROR, SdkError.PermissionDenied)
+        if (bound) return
+        if (appContext.checkSelfPermission("com.oplus.permission.safe.IOT") != PackageManager.PERMISSION_GRANTED) {
+            state.value = Connection(State.ERROR, SdkError.PermissionDenied)
             return
         }
-
-        // 2) Try to bind
-        _connection.value = Connection(State.CONNECTING, null)
-        val intent = Intent(ACTION_PENCIL_SDK).setPackage(PKG_IPE)
-        Log.d(TAG, "bind(): action=$ACTION_PENCIL_SDK pkg=$PKG_IPE")
-
-        try {
-            val ok = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-            Log.d(TAG, "bindService returned: $ok")
-            if (!ok) {
-                _connection.value = Connection(State.ERROR, SdkError.ServiceUnavailable)
-                return
-            }
-            isBound = true
-        } catch (se: SecurityException) {
-            Log.e(TAG, "SecurityException on bind", se)
-            _connection.value = Connection(State.ERROR, SdkError.PermissionDenied)
-        } catch (t: Throwable) {
-            Log.e(TAG, "bind error", t)
-            _connection.value = Connection(State.ERROR, SdkError.Unknown(t))
+        state.value = Connection(State.CONNECTING)
+        val intent = Intent("com.oplus.ipemanager.ACTION.PENCIL_SDK").setPackage("com.oplus.ipemanager")
+        bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+        if (!bound) {
+            appContext.unbindService(conn)
+            state.value = Connection(State.ERROR, SdkError.ServiceUnavailable)
         }
     }
 
-    /** Unbind if currently bound. */
     fun unbind() {
-        if (!isBound) return
-        runCatching { appContext.unbindService(conn) }
-            .onFailure { Log.w(TAG, "unbind() error", it) }
-        stopVibration();
-        isBound = false
-        sdk = null
-        _connection.value = Connection(State.DISCONNECTED, null)
+        if (!bound) return
+        if (Haptics.isRunning) stopVibration()
+        link?.let { if (it.api.asBinder().isBinderAlive) it.api.unsetISdkAidlCallback(it) }
+        appContext.unbindService(conn)
+        bound = false
+        link = null
+        state.value = Connection(State.DISCONNECTED)
     }
 
-    fun setVibrationType(type: Vibration): Boolean {
-        val api = sdk ?: return failNotConnected("setVibrationType")
-        return runCatching {
-            api.setVibrationType(type.ordinal)
-            Log.d(TAG, "setVibrationType -> $type")
-            true
-        }.onFailure { Log.e(TAG, "setVibrationType($type) failed", it) }
-            .getOrDefault(false)
-    }
-
-    fun setVibrationType(typeName: String): Boolean {
-        val enumVal = runCatching { Vibration.valueOf(typeName.uppercase()) }.getOrNull()
-        return enumVal?.let { setVibrationType(it) } ?: false.also {
-            Log.w(TAG, "Unknown vibration type: $typeName")
+    fun status(texture: Int): Int {
+        if (state.value.error is SdkError.PermissionDenied) return IPenFeedback.PERMISSION_MISSING
+        val current = link ?: return IPenFeedback.SERVICE_OFF
+        val device = current.pen
+        val api = current.api
+        val state = when {
+            !api.asBinder().isBinderAlive -> IPenFeedback.SERVICE_OFF
+            api.pencilConnectState != BluetoothProfile.STATE_CONNECTED -> IPenFeedback.DISCONNECTED
+            IpeFeature.FEEDBACK_VIBRATION !in api.supportFeatures -> IPenFeedback.UNSUPPORTED
+            !api.vibrationSwitchState -> IPenFeedback.DISABLED
+            else -> IPenFeedback.READY
         }
+        device.writing = state == IPenFeedback.READY
+        if (!device.writing) device.marker = false
+        if (state != IPenFeedback.READY) return state
+        if (texture == IPenFeedback.MARKER) {
+            device.marker = api.supportsMarker()
+            if (!device.marker) return IPenFeedback.UNSUPPORTED
+        }
+        return if (link === current && current.pen === device) IPenFeedback.READY else IPenFeedback.DISCONNECTED
+    }
+
+    // 手写笔服务 SDK 2.1 的 isNewFeatureSupported 位于原有十二个 AIDL 方法之后。
+    private fun ISdkAidlInterface.supportsMarker(): Boolean {
+        if (suportSdkVersion < 20100) return false
+        val query = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            query.writeInterfaceToken(ISdkAidlInterface.DESCRIPTOR)
+            query.writeString("marker_pen_vibration")
+            if (!asBinder().transact(IBinder.FIRST_CALL_TRANSACTION + 12, query, reply, 0)) return false
+            reply.readException()
+            return reply.readBoolean()
+        } finally {
+            reply.recycle()
+            query.recycle()
+        }
+    }
+
+    fun setVibrationType(type: Vibration) {
+        require(type != Vibration.FUNCTION_VIBRATION)
+        sdk?.setVibrationType(type.ordinal)
+    }
+
+    fun setTexture(texture: Int) {
+        require(texture in IPenFeedback.PENCIL..IPenFeedback.MARKER)
+        checkNotNull(sdk).setVibrationType(texture - IPenFeedback.PENCIL)
     }
 
     fun startVibration(): Boolean {
-        val api = sdk ?: return failNotConnected("startVibration")
-        return runCatching {
-            api.startFeedBackVibration()
-            true
-        }.onFailure { Log.e(TAG, "startFeedBackVibration failed", it) }
-            .getOrDefault(false)
+        val api = sdk ?: return false
+        api.startFeedBackVibration()
+        return true
     }
 
     fun stopVibration(): Boolean {
-        val api = sdk ?: return failNotConnected("stopVibration")
-        return runCatching {
-            api.stopFeedBackVibration()
-            true
-        }.onFailure { Log.e(TAG, "stopFeedBackVibration failed", it) }
-            .getOrDefault(false)
-    }
-
-    private fun failNotConnected(what: String): Boolean {
-        Log.w(TAG, "$what: not connected")
-        _connection.value = Connection(State.ERROR, SdkError.NotConnected)
-        return false
-    }
-
-    /** Optional diagnostics, kept from your original class. */
-    fun logEnvironmentOnce() {
-        val ai = runCatching {
-            appContext.packageManager.getApplicationInfo(appContext.packageName, 0)
-        }.getOrNull()
-        val apkPath = ai?.publicSourceDir
-        val isPriv = apkPath?.startsWith("/system/priv-app/") == true
-
-        Log.i(TAG, "sdkInt=${android.os.Build.VERSION.SDK_INT} " +
-                "device=${android.os.Build.DEVICE}/${android.os.Build.PRODUCT} " +
-                "model=${android.os.Build.MODEL}")
-        Log.i(TAG, "APK path=$apkPath (priv-app=$isPriv)")
-
-        val iot = ContextCompat.checkSelfPermission(appContext, PERM_IOT)
-        Log.i(TAG, "checkPermission($PERM_IOT) => " +
-                if (iot == PackageManager.PERMISSION_GRANTED) "GRANTED" else "DENIED")
+        val api = sdk ?: return false
+        api.stopFeedBackVibration()
+        return true
     }
 }

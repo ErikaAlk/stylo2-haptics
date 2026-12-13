@@ -1,143 +1,147 @@
 package io.github.yeetingwaterbottle.stylo2.haptics
 
+import android.content.Intent
 import android.os.Bundle
-import android.widget.ArrayAdapter
+import android.provider.Settings
 import androidx.activity.ComponentActivity
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
-import com.google.android.material.snackbar.Snackbar
-import android.content.res.ColorStateList
-import com.google.android.material.chip.Chip
-import com.google.android.material.color.MaterialColors
-import com.oplus.ipemanager.sdk.Vibration
-import io.github.yeetingwaterbottle.stylo2.haptics.databinding.ActivityMainBinding
-import kotlinx.coroutines.launch
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import click.erikaalk.coloroskit.CoText
+import click.erikaalk.coloroskit.CoTheme
+import click.erikaalk.coloroskit.coClearFocusOnTap
+import click.erikaalk.coloroskit.components.*
+import click.erikaalk.coloroskit.tokens.CoTokens
+import com.oplus.ocs.ipemanager.sdk.Vibration
+
+private val presets = linkedMapOf(Vibration.PENCIL to "铅笔", Vibration.ERASER to "橡皮",
+    Vibration.BALLPEN to "圆珠笔", Vibration.PEN to "钢笔")
+
+internal fun StylusVibrationClient.Connection.description(): String = when (state) {
+    StylusVibrationClient.State.DISCONNECTED -> "未连接"
+    StylusVibrationClient.State.CONNECTING -> "正在连接"
+    StylusVibrationClient.State.CONNECTED_SDK -> "已连接"
+    StylusVibrationClient.State.CONNECTED_WRONG_IFACE -> "系统手写笔服务版本不兼容"
+    StylusVibrationClient.State.ERROR -> when (error) {
+        StylusVibrationClient.SdkError.PermissionDenied -> "系统未授予手写笔服务权限"
+        else -> "系统手写笔服务不可用"
+    }
+}
 
 class MainActivity : ComponentActivity() {
-
-    private lateinit var binding: ActivityMainBinding
-    private lateinit var client: StylusVibrationClient
+    private val client by lazy { Haptics.client(this) }
+    private val prefs by lazy { Prefs(this) }
+    private var allowed by mutableStateOf(emptySet<String>())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
+        enableEdgeToEdge()
+        Haptics.bind(this)
+        setContent { CoTheme { SettingsPage() } }
+    }
 
-        client = StylusVibrationClient(applicationContext)
+    override fun onResume() {
+        super.onResume()
+        allowed = prefs.whitelist
+    }
 
-        // Dropdown: list vibration presets
-        val presets = Vibration.values().map { it.name.lowercase().replaceFirstChar(Char::titlecase) }
-        binding.dropdownVibration.setAdapter(
-            ArrayAdapter(this, android.R.layout.simple_list_item_1, presets)
-        )
-        binding.dropdownVibration.setOnItemClickListener { _, _, pos, _ ->
-            val chosen = Vibration.values()[pos]
-            client.setVibrationType(chosen)
+    @Composable
+    private fun SettingsPage() {
+        val connection by client.connection.collectAsState()
+        val running by Haptics.feedbackActive.collectAsState()
+        val enabled by PenHapticsService.watching.collectAsState()
+        var auto by remember { mutableStateOf(prefs.autoMode) }
+        var preset by remember { mutableStateOf(prefs.preset) }
+        val connected = connection.state == StylusVibrationClient.State.CONNECTED_SDK
+        val pending = connection.state == StylusVibrationClient.State.CONNECTING
+        val notebook = PenFeedbackService.NOTEBOOK
+        LaunchedEffect(connection) {
+            if (connected && !prefs.autoMode) prefs.preset?.let(client::setVibrationType)
         }
-
-        // Bind / Unbind
-        binding.btnBind.setOnClickListener { client.bind() }
-        binding.btnUnbind.setOnClickListener { client.unbind() }
-
-        // Enable/disable switch starts/stops vibration
-        binding.switchEnable.setOnCheckedChangeListener { _, checked ->
-            val ok = if (checked) client.startVibration() else client.stopVibration()
-            if (!ok) {
-                // Failure here likely means not connected; show a small hint
-                Snackbar.make(binding.root, "Operation failed (not connected?)", Snackbar.LENGTH_SHORT).show()
-                binding.switchEnable.isChecked = false
+        Paper("手写笔震感") {
+            item {
+                CoCardGroup {
+                    item("手写笔服务", summary = connection.description())
+                    item("自动模式", summary = "仅在允许的应用内启用震感", trailing = CoTrailing.Switch(auto) { on ->
+                        Haptics.finishWriting(this@MainActivity)
+                        Haptics.setRunning(this@MainActivity, false)
+                        prefs.autoMode = on
+                        auto = on
+                        if (on) PenHapticsService.reevaluate()
+                    })
+                    if (!auto) item("手动开启震感", enabled = connected && preset != null,
+                        trailing = CoTrailing.Switch(running) { Haptics.setRunning(this@MainActivity, it) })
+                }
             }
-        }
-
-        // Observe connection state + error and reflect in UI
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                client.connection.collect { c ->
-                    val (state, err) = c
-
-                    // Chip text & enabled state for controls
-                    binding.chipStatus.text = when (state) {
-                        StylusVibrationClient.State.DISCONNECTED -> "Disconnected"
-                        StylusVibrationClient.State.CONNECTING -> "Connecting…"
-                        StylusVibrationClient.State.CONNECTED_SDK -> "Connected"
-                        StylusVibrationClient.State.CONNECTED_WRONG_IFACE -> "Wrong interface"
-                        StylusVibrationClient.State.ERROR -> when (err) {
-                            StylusVibrationClient.SdkError.PermissionDenied -> "Permission denied"
-                            StylusVibrationClient.SdkError.ServiceUnavailable -> "Service unavailable"
-                            StylusVibrationClient.SdkError.NotConnected -> "Not connected"
-                            is StylusVibrationClient.SdkError.WrongInterface -> "Wrong interface"
-                            is StylusVibrationClient.SdkError.Remote -> "Remote error"
-                            is StylusVibrationClient.SdkError.Unknown -> "Error"
-                            null -> "Error"
+            if (auto) item {
+                CoCardGroup {
+                    item("前台检测", summary = if (enabled) "已开启" else "在无障碍设置中开启 Stylo2 Haptics",
+                        trailing = CoTrailing.Arrow, onClick = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+                    item("墨鹅笔记", summary = "随笔刷切换震感，抬笔时停止",
+                        trailing = CoTrailing.Switch(notebook in allowed) { on ->
+                            prefs.toggle(notebook, on)
+                            allowed = prefs.whitelist
+                            PenHapticsService.reevaluate()
+                        })
+                    item("允许震感的应用", trailing = CoTrailing.Status("${allowed.size} 个"),
+                        onClick = { startActivity(Intent(this@MainActivity, AppPickerActivity::class.java)) })
+                }
+            }
+            item {
+                CoCardRow(CoCardPosition.Full) {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        CoText(if (auto) "其他应用的震感" else "书写震感")
+                        if (preset == null) CoText("请选择书写震感", style = CoTokens.Type.bodyS)
+                        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for ((value, label) in presets) {
+                                CoChip(label, value == preset, {
+                                    val restart = running && !auto
+                                    if (restart) Haptics.setRunning(this@MainActivity, false)
+                                    prefs.choosePreset(value)
+                                    preset = value
+                                    client.setVibrationType(value)
+                                    if (restart) Haptics.setRunning(this@MainActivity, true)
+                                    if (auto) PenHapticsService.reevaluate()
+                                }, large = false)
+                            }
                         }
-                    }
-
-                    binding.chipStatus.applyStatusColors(state, err)
-
-                    val connected = state == StylusVibrationClient.State.CONNECTED_SDK
-                    binding.dropdownVibration.isEnabled = connected
-                    binding.switchEnable.isEnabled = connected
-
-                    // Show specific, user-facing explanations only when it changes to ERROR
-                    if (state == StylusVibrationClient.State.ERROR && err != null) {
-                        val message = when (err) {
-                            StylusVibrationClient.SdkError.PermissionDenied ->
-                                "Permission denied by system. This app likely lacks the required IOT permission."
-                            StylusVibrationClient.SdkError.ServiceUnavailable ->
-                                "Pencil SDK service not found or not available on this device."
-                            is StylusVibrationClient.SdkError.WrongInterface ->
-                                "Incompatible SDK interface (${err.found ?: "unknown"})."
-                            StylusVibrationClient.SdkError.NotConnected ->
-                                "Not connected to the SDK. Tap Bind first."
-                            is StylusVibrationClient.SdkError.Remote ->
-                                "Remote call failed: ${err.cause?.message ?: "unknown"}"
-                            is StylusVibrationClient.SdkError.Unknown ->
-                                "Unexpected error: ${err.cause?.message ?: "unknown"}"
-                        }
-                        Snackbar.make(binding.root, message, Snackbar.LENGTH_LONG).show()
-                    }
-
-                    // Reset the switch if we lost connection
-                    if (!connected && binding.switchEnable.isChecked) {
-                        binding.switchEnable.isChecked = false
                     }
                 }
             }
+            item {
+                val disconnect = connected || connection.state == StylusVibrationClient.State.CONNECTED_WRONG_IFACE
+                CoButton(if (disconnect) "断开手写笔服务" else "连接手写笔服务", {
+                    if (disconnect) {
+                        client.unbind()
+                        Haptics.onDisconnected()
+                    } else Haptics.bind(this@MainActivity)
+                }, Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    type = if (disconnect) CoButtonType.Secondary else CoButtonType.Primary,
+                    enabled = !pending, loading = pending)
+            }
         }
-
     }
+}
 
-    private fun Chip.applyStatusColors(
-        state: StylusVibrationClient.State,
-        err: StylusVibrationClient.SdkError?
-    ) {
-        val (bgAttr, fgAttr) = when {
-            state == StylusVibrationClient.State.CONNECTED_SDK ->
-                com.google.android.material.R.attr.colorPrimaryContainer to
-                        com.google.android.material.R.attr.colorOnPrimaryContainer
-            state == StylusVibrationClient.State.CONNECTING ->
-                com.google.android.material.R.attr.colorSecondaryContainer to
-                        com.google.android.material.R.attr.colorOnSecondaryContainer
-            state == StylusVibrationClient.State.CONNECTED_WRONG_IFACE ->
-                com.google.android.material.R.attr.colorTertiaryContainer to
-                        com.google.android.material.R.attr.colorOnTertiaryContainer
-            state == StylusVibrationClient.State.ERROR &&
-                    err is StylusVibrationClient.SdkError.PermissionDenied ->
-                com.google.android.material.R.attr.colorErrorContainer to
-                        com.google.android.material.R.attr.colorOnErrorContainer
-            state == StylusVibrationClient.State.ERROR ->
-                com.google.android.material.R.attr.colorErrorContainer to
-                        com.google.android.material.R.attr.colorOnErrorContainer
-            else -> // DISCONNECTED
-                com.google.android.material.R.attr.colorSurfaceVariant to
-                        com.google.android.material.R.attr.colorOnSurface
-        }
-
-        val bg = MaterialColors.getColor(this, bgAttr)
-        val fg = MaterialColors.getColor(this, fgAttr)
-        chipBackgroundColor = ColorStateList.valueOf(bg)
-        setTextColor(fg)
+@Composable
+internal fun Paper(title: String, back: (() -> Unit)? = null, content: LazyListScope.() -> Unit) {
+    val state = rememberLazyListState()
+    val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    Box(Modifier.fillMaxSize().background(CoTokens.Color.bgGrouped.current).coClearFocusOnTap()) {
+        LazyColumn(Modifier.widthIn(max = 740.dp).fillMaxSize().align(Alignment.TopCenter).imePadding(), state,
+            contentPadding = PaddingValues(top = top + CoTokens.TopBar.largeTitleHeight + 16.dp, bottom = bottom + 32.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp), content = content)
+        CoTopBar(title, Modifier.widthIn(max = 740.dp).align(Alignment.TopCenter),
+            navigation = back?.let { CoBarAction("返回", it, icon = { color -> CoBackIcon(color) }) },
+            scrolledPx = { if (state.firstVisibleItemIndex > 0) 1000f else state.firstVisibleItemScrollOffset.toFloat() },
+            largeTitle = true, snap = state)
     }
-
 }
