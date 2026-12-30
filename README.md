@@ -1,5 +1,7 @@
 # Stylo2 Haptics
 
+[更新记录](CHANGELOG.md)
+
 2.1.1 支持在兼容的 ColorOS 平板上使用手写笔模拟书写震感。辅助应用需要系统手写笔服务和系统已授予的 `com.oplus.permission.safe.IOT`。安装包使用原应用包名 `io.github.yeetingwaterbottle.stylo2.haptics`。
 
 ## 使用
